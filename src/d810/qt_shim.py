@@ -33,120 +33,21 @@ Usage:
 from __future__ import annotations
 
 import sys
-
-from d810.core.typing import Any, Literal
+from d810.core.typing import Any, Literal, Union, cast
 
 
 def _is_ida_gui_available() -> bool:
-    """Check if we're running in IDA GUI mode where Qt is available.
-
-    Returns True if:
-    - Running inside IDA Pro GUI (ida64/ida32, not idat64/idat32)
-    - Qt bindings should be importable
-
-    Returns False if:
-    - Running in headless IDA (idat64/idat32)
-    - Running via idalib/idapro module
-    - Running in pytest or other non-GUI environment
-    """
-    # ast-grep-ignore: no-ida-try-import
+    """Check whether IDAPython is hosted by the IDA GUI."""
     try:
-        import idaapi
+        from ida_kernwin import is_idaq
     except ImportError:
         return False
-
-    is_idaq = getattr(idaapi, "is_idaq", None)
-    return bool(is_idaq and is_idaq())
+    # Embedded Python can report the configured interpreter as sys.executable.
+    return is_idaq()
 
 
 # Skip Qt imports entirely if not in GUI mode
 _QT_AVAILABLE = _is_ida_gui_available()
-QT_GRAPHICS_AVAILABLE = False
-
-# --- Signal/Slot spelling compatibility --------------------------------------
-#
-# PyQt5 spells these ``pyqtSignal``/``pyqtSlot``; PySide6 spells them
-# ``Signal``/``Slot``. Neither binding carries the other's names, so code
-# written against one spelling raises a bare AttributeError under the other --
-# exactly what this shim exists to hide. Resolve both spellings once and export
-# them from the shim.
-#
-# The resolver must never import anything: importing a Qt binding inside a
-# headless IDA can take the interpreter down with it. It only reads attributes
-# off a module it was handed, and never writes to that module -- mutating a
-# binding is process-global and would be seen by every other plugin loaded
-# alongside us (and would corrupt ``hasattr(QtCore, "pyqtSignal")`` as a
-# binding-detection idiom).
-
-_SIGNAL_SLOT_SPELLINGS = (("Signal", "pyqtSignal"), ("Slot", "pyqtSlot"))
-
-
-class _StubSignal:
-    """No-op signal, so class-level signal definitions work headlessly."""
-
-    def emit(self, *args, **kwargs) -> None:
-        pass
-
-    def connect(self, *args, **kwargs) -> None:
-        pass
-
-    def disconnect(self, *args, **kwargs) -> None:
-        pass
-
-
-def _stub_signal(*args, **kwargs) -> _StubSignal:
-    """Stub signal factory for non-GUI environments."""
-    return _StubSignal()
-
-
-def _stub_slot(*args, **kwargs):
-    """Stub slot decorator for non-GUI environments."""
-
-    def decorate(func):
-        return func
-
-    return decorate
-
-
-def _loaded_qtcore() -> Any | None:
-    """Return an already-imported QtCore, or None.
-
-    Reads ``sys.modules`` only. It must never import a binding, and never
-    probe with ``importlib.util.find_spec`` either: importing Qt inside a
-    headless IDA can take the interpreter down. A binding that is *already*
-    loaded is safe to read -- headless IDA 9.1 ships with PyQt5 imported, and
-    QtCore works fine there even though QtWidgets does not.
-    """
-    for module_name in ("PySide6.QtCore", "PyQt5.QtCore"):
-        qtcore = sys.modules.get(module_name)
-        if qtcore is not None:
-            return qtcore
-    return None
-
-
-def _resolve_signal_slot(qtcore: Any | None) -> dict[str, Any]:
-    """Resolve all four Signal/Slot spellings from whichever one ``qtcore`` has.
-
-    Returns a mapping of every spelling to the single underlying factory, so a
-    caller may use either binding's vocabulary. Missing names -- and a
-    ``qtcore`` of None -- fall back to the headless stubs. Imports nothing
-    and mutates nothing.
-
-    >>> import types
-    >>> names = _resolve_signal_slot(types.SimpleNamespace(Signal=int))
-    >>> names["pyqtSignal"] is names["Signal"] is int
-    True
-    """
-    resolved: dict[str, Any] = {}
-    for pyside_name, pyqt_name in _SIGNAL_SLOT_SPELLINGS:
-        factory = getattr(qtcore, pyside_name, None)
-        if factory is None:
-            factory = getattr(qtcore, pyqt_name, None)
-        if factory is None:
-            factory = _stub_signal if pyside_name == "Signal" else _stub_slot
-        resolved[pyside_name] = factory
-        resolved[pyqt_name] = factory
-    return resolved
 
 
 # Version detection constants (similar to six.PY2, six.PY3)
@@ -155,7 +56,6 @@ QT5: bool = False
 QT6: bool = False
 QT_VERSION: Literal[5, 6] = 5  # type: ignore[assignment]
 QT_BINDING: Literal["PyQt5", "PySide6"] = "PyQt5"  # type: ignore[assignment]
-sip: Any = None
 
 # Skip Qt imports if not in GUI mode - prevents errors in headless/idalib mode
 if not _QT_AVAILABLE:
@@ -199,24 +99,21 @@ if not _QT_AVAILABLE:
 
         class QTimer(ProxyClass): ...
 
-        class QSortFilterProxyModel(ProxyClass):
-            def __init__(self, parent: Any = ...) -> None: ...
-            def setSourceModel(self, model: Any) -> None: ...
-            def sourceModel(self) -> Any: ...
-            def setFilterKeyColumn(self, column: int) -> None: ...
-            def setFilterCaseSensitivity(self, cs: int) -> None: ...
-            def setFilterRegularExpression(self, pattern: Any) -> None: ...
-            def setFilterFixedString(self, pattern: str) -> None: ...
-            def mapToSource(self, proxyIndex: Any) -> Any: ...
-            def mapFromSource(self, sourceIndex: Any) -> Any: ...
-            def sort(self, column: int, order: int = ...) -> None: ...
+        # Signal/Slot compatibility (will be set up by _setup_compatibility)
+        @staticmethod
+        def pyqtSignal(*args, **kwargs):  # type: ignore[misc]
+            """Stub for pyqtSignal in non-GUI environments.
 
-        # Signal/Slot compatibility: carry BOTH bindings' spellings, so code
-        # written against either vocabulary keeps working headlessly.
-        Signal = staticmethod(_stub_signal)
-        pyqtSignal = staticmethod(_stub_signal)
-        Slot = staticmethod(_stub_slot)
-        pyqtSlot = staticmethod(_stub_slot)
+            Returns a callable that acts as a no-op signal descriptor.
+            This allows class-level signal definitions to work without errors
+            in headless/test environments.
+            """
+            class _StubSignal:
+                """Stub signal that can be assigned and called without errors."""
+                def emit(self, *args, **kwargs): pass
+                def connect(self, *args, **kwargs): pass
+                def disconnect(self, *args, **kwargs): pass
+            return _StubSignal()
 
     class QtGui(ProxyNamespace):
         class QColor(ProxyClass):
@@ -327,15 +224,6 @@ if not _QT_AVAILABLE:
             def setWindowTitle(self, title: str) -> None: ...
 
         class QDialog(QWidget): ...
-
-        class QDialogButtonBox(QWidget):
-            # StandardButton enum values
-            Ok: int = ...  # type: ignore[assignment]
-            Cancel: int = ...  # type: ignore[assignment]
-
-            def __init__(self, buttons: int = ..., parent: Any = ...) -> None: ...
-            def accepted(self): ...  # Signal
-            def rejected(self): ...  # Signal
 
         class QColorDialog(QDialog): ...
 
@@ -470,26 +358,6 @@ if not _QT_AVAILABLE:
             def font(self) -> Any: ...
             def setFont(self, font: Any) -> None: ...
 
-        class QTreeView(QAbstractItemView):
-            def __init__(self, parent: Any = ...) -> None: ...
-            def setModel(self, model: Any) -> None: ...
-            def model(self) -> Any: ...
-            def header(self) -> Any: ...
-            def setRootIsDecorated(self, show: bool) -> None: ...
-            def setAlternatingRowColors(self, enable: bool) -> None: ...
-            def setExpandsOnDoubleClick(self, enable: bool) -> None: ...
-            def setSelectionMode(self, mode: int) -> None: ...
-            def setSelectionBehavior(self, behavior: int) -> None: ...
-            def setEditTriggers(self, triggers: int) -> None: ...
-            def setSortingEnabled(self, enable: bool) -> None: ...
-            def setContextMenuPolicy(self, policy: int) -> None: ...
-            def customContextMenuRequested(self): ...  # Signal
-            def selectionModel(self) -> Any: ...
-            def viewport(self) -> Any: ...
-            def indexAt(self, pos: Any) -> Any: ...
-            def expandAll(self) -> None: ...
-            def resizeColumnToContents(self, column: int) -> None: ...
-
         class QTreeWidget(QWidget):
             def __init__(self, parent: Any = ...) -> None: ...
             def setColumnCount(self, columns: int) -> None: ...
@@ -526,13 +394,6 @@ if not _QT_AVAILABLE:
             def getExistingDirectory(
                 parent: Any = ..., caption: str = ..., directory: str = ...
             ) -> str: ...
-            @staticmethod
-            def getSaveFileName(
-                parent: Any = ...,
-                caption: str = ...,
-                directory: str = ...,
-                filter: str = ...,
-            ) -> tuple[str, str]: ...
 
         class QCheckBox(QWidget):
             def __init__(self, text: str = ..., parent: Any = ...) -> None: ...
@@ -593,7 +454,6 @@ if not _QT_AVAILABLE:
     QCheckBox = QtWidgets.QCheckBox
     QComboBox = QtWidgets.QComboBox
     QDialog = QtWidgets.QDialog
-    QDialogButtonBox = QtWidgets.QDialogButtonBox
     QFileDialog = QtWidgets.QFileDialog
     QFrame = QtWidgets.QFrame
     QHBoxLayout = QtWidgets.QHBoxLayout
@@ -619,12 +479,10 @@ if not _QT_AVAILABLE:
     QTextBrowser = QtWidgets.QTextBrowser
     QTextEdit = QtWidgets.QTextEdit
     QToolButton = QtWidgets.QToolButton
-    QTreeView = QtWidgets.QTreeView
     QTreeWidget = QtWidgets.QTreeWidget
     QTreeWidgetItem = QtWidgets.QTreeWidgetItem
     QVBoxLayout = QtWidgets.QVBoxLayout
     QWidget = QtWidgets.QWidget
-    QSortFilterProxyModel = QtCore.QSortFilterProxyModel
     _QT_MODULE = None
 
     # Pre-combined TextInteractionFlag constant for headless mode
@@ -656,7 +514,6 @@ else:
             QCheckBox,
             QComboBox,
             QDialog,
-            QDialogButtonBox,
             QDoubleSpinBox,
             QFileDialog,
             QFrame,
@@ -675,9 +532,9 @@ else:
             QSplitter,
             QStatusBar,
             QStyleFactory,
+            QTabWidget,
             QTableWidget,
             QTableWidgetItem,
-            QTabWidget,
             QTextBrowser,
             QTextEdit,
             QToolButton,
@@ -692,19 +549,15 @@ else:
         QT5 = False
         QT6 = True
         _QT_MODULE = "PySide6"
-        QT_GRAPHICS_AVAILABLE = all(
-            hasattr(QtWidgets, name) for name in ("QGraphicsScene", "QGraphicsView")
-        )
 
         # Pre-combined TextInteractionFlag for text selection (PySide6)
         TEXT_SELECTABLE = QtCore.Qt.TextInteractionFlag(
-            QtCore.Qt.TextSelectableByMouse.value
-            | QtCore.Qt.TextSelectableByKeyboard.value
+            QtCore.Qt.TextSelectableByMouse.value | QtCore.Qt.TextSelectableByKeyboard.value
         )
     except ImportError:
-        # Older IDA builds use PyQt5 and may omit the bundled sip module.
+        # Fall back to PyQt5 (IDA 9.1, Qt5)
         try:
-            from PyQt5 import QtCore, QtGui, QtWidgets
+            from PyQt5 import QtCore, QtGui, QtWidgets, sip
             from PyQt5.QtCore import QEvent, QObject, Qt, QTimer
             from PyQt5.QtGui import (
                 QBrush,
@@ -715,7 +568,6 @@ else:
                 QKeyEvent,
                 QKeySequence,
                 QPalette,
-                QPixmap,
                 QStandardItem,
                 QStandardItemModel,
                 QTextCursor,
@@ -726,7 +578,6 @@ else:
                 QCheckBox,
                 QComboBox,
                 QDialog,
-                QDialogButtonBox,
                 QDoubleSpinBox,
                 QFileDialog,
                 QFrame,
@@ -738,6 +589,7 @@ else:
                 QMainWindow,
                 QMenu,
                 QMessageBox,
+                QPixmap,
                 QPushButton,
                 QScrollArea,
                 QShortcut,
@@ -746,9 +598,9 @@ else:
                 QSplitter,
                 QStatusBar,
                 QStyleFactory,
+                QTabWidget,
                 QTableWidget,
                 QTableWidgetItem,
-                QTabWidget,
                 QTextBrowser,
                 QTextEdit,
                 QToolButton,
@@ -758,28 +610,14 @@ else:
                 QWidget,
             )
 
-            try:
-                from PyQt5 import sip
-            except ImportError:
-                try:
-                    import sip
-                except ImportError:
-                    sip = None
-
             QT_VERSION = 5  # type: ignore[assignment]
             QT_BINDING = "PyQt5"  # type: ignore[assignment]
             QT5 = True
             QT6 = False
             _QT_MODULE = "PyQt5"
-            QT_GRAPHICS_AVAILABLE = all(
-                hasattr(QtWidgets, name)
-                for name in ("QGraphicsScene", "QGraphicsView")
-            )
 
             # Pre-combined TextInteractionFlag for text selection (PyQt5)
-            TEXT_SELECTABLE = (
-                QtCore.Qt.TextSelectableByMouse | QtCore.Qt.TextSelectableByKeyboard
-            )
+            TEXT_SELECTABLE = QtCore.Qt.TextSelectableByMouse | QtCore.Qt.TextSelectableByKeyboard
         except ImportError:
             raise ImportError(
                 "Neither PySide6 nor PyQt5 could be imported. "
@@ -821,6 +659,13 @@ def _setup_compatibility() -> None:
     if not hasattr(QDialog, "exec_"):
         QDialog.exec_ = QDialog.exec  # type: ignore[method-assign]
 
+    # PySide6 uses Signal/Slot, but PyQt5 uses pyqtSignal/pyqtSlot
+    # Create aliases for backward compatibility
+    if not hasattr(QtCore, "pyqtSignal"):
+        QtCore.pyqtSignal = QtCore.Signal  # type: ignore[attr-defined]
+    if not hasattr(QtCore, "pyqtSlot"):
+        QtCore.pyqtSlot = QtCore.Slot  # type: ignore[attr-defined]
+
     # Ensure keyboard modifier shortcuts work (Qt.CTRL, Qt.ALT, etc.)
     # PySide6 may use different enum access patterns
     if not hasattr(Qt, "CTRL"):
@@ -847,15 +692,11 @@ def _setup_compatibility() -> None:
     # Try direct access - it may work even though hasattr returns False
     try:
         # Direct access to enum values (works even if hasattr returns False)
-        QTreeWidget.ExtendedSelection = (
-            QAbstractItemView.SelectionMode.ExtendedSelection
-        )  # type: ignore[attr-defined]
+        QTreeWidget.ExtendedSelection = QAbstractItemView.SelectionMode.ExtendedSelection  # type: ignore[attr-defined]
         QTreeWidget.SingleSelection = QAbstractItemView.SelectionMode.SingleSelection  # type: ignore[attr-defined]
         QTreeWidget.MultiSelection = QAbstractItemView.SelectionMode.MultiSelection  # type: ignore[attr-defined]
         QTreeWidget.NoSelection = QAbstractItemView.SelectionMode.NoSelection  # type: ignore[attr-defined]
-        QTreeWidget.ContiguousSelection = (
-            QAbstractItemView.SelectionMode.ContiguousSelection
-        )  # type: ignore[attr-defined]
+        QTreeWidget.ContiguousSelection = QAbstractItemView.SelectionMode.ContiguousSelection  # type: ignore[attr-defined]
     except (AttributeError, TypeError):
         # Fallback: try QTreeWidget.SelectionMode (shouldn't happen in PySide6)
         try:
@@ -863,9 +704,7 @@ def _setup_compatibility() -> None:
             QTreeWidget.SingleSelection = QTreeWidget.SelectionMode.SingleSelection  # type: ignore[attr-defined]
             QTreeWidget.MultiSelection = QTreeWidget.SelectionMode.MultiSelection  # type: ignore[attr-defined]
             QTreeWidget.NoSelection = QTreeWidget.SelectionMode.NoSelection  # type: ignore[attr-defined]
-            QTreeWidget.ContiguousSelection = (
-                QTreeWidget.SelectionMode.ContiguousSelection
-            )  # type: ignore[attr-defined]
+            QTreeWidget.ContiguousSelection = QTreeWidget.SelectionMode.ContiguousSelection  # type: ignore[attr-defined]
         except (AttributeError, TypeError):
             # If both fail, we can't set up the compatibility shim
             # This should not happen in normal circumstances
@@ -891,8 +730,7 @@ def set_high_dpi_attributes() -> None:
         # Qt6: High DPI scaling is always enabled, but we can set rounding policy
         try:
             QApplication.setAttribute(
-                Qt.HighDpiScaleFactorRoundingPolicy.PassThrough,
-                True,  # type: ignore[attr-defined]
+                Qt.HighDpiScaleFactorRoundingPolicy.PassThrough, True  # type: ignore[attr-defined]
             )
         except AttributeError:
             # Attribute might not exist in all Qt6 versions
@@ -923,20 +761,19 @@ def get_text_margins_as_tuple(line_edit: "QLineEdit") -> tuple[int, int, int, in
         return margins
 
 
-def qt_flag_or(*flags: Any) -> Any:
+def qt_flag_or(*flags) -> Union[int, "Qt.ItemFlag"]:  # type: ignore[valid-type]
     """
     Helper function to combine Qt flags that works with both PyQt5 and PySide6.
 
     In PySide6, enum flags need to use .value for bitwise operations, and the result
-    must be converted back to the original flag family. In PyQt5, values are
-    generally integers but may still be a QFlags wrapper.
+    must be converted back to the enum type using Qt.ItemFlag.
+    In PyQt5, flags can be used directly as integers.
 
     Args:
         *flags: Variable number of Qt flag enum values to combine.
 
     Returns:
-        Combined flags in the same family as the first argument, or an integer
-        when the binding does not expose a constructible flag wrapper.
+        Combined flags as an integer (PyQt5) or ItemFlag enum type (PySide6).
     """
     if not flags:
         return 0
@@ -947,12 +784,21 @@ def qt_flag_or(*flags: Any) -> Any:
         flag_value = flag.value if hasattr(flag, "value") else int(flag)
         result |= flag_value
 
-    # Preserve the first flag's family.  Qt uses distinct wrappers for item,
-    # alignment, dialog, and text-interaction flags; coercing every result to
-    # ItemFlag works only for item.setFlags() and breaks other Qt setters.
+    # In PySide6, convert the integer result back to Qt.ItemFlag enum type
+    if QT6:
+        try:
+            # Use Qt.ItemFlag to construct the enum from the combined integer value
+            item_flag = Qt.ItemFlag(result)  # type: ignore[call-overload]
+            return cast("Qt.ItemFlag", item_flag)
+        except (ValueError, TypeError, AttributeError):
+            # If conversion fails, return int (fallback)
+            return result
+
+    # PyQt5: Attempt to return Qt.ItemFlags object to satisfy strict type checks
+    # Some bindings (like IDA's) are strict about types and don't accept raw ints
     try:
-        return type(flags[0])(result)
-    except (ValueError, TypeError):
+        return Qt.ItemFlags(result)  # type: ignore[attr-defined]
+    except (AttributeError, TypeError):
         return result
 
 
@@ -972,34 +818,12 @@ def wrapinstance(ptr: int, base) -> object:
     """
     if QT6:
         return shiboken6.wrapInstance(ptr, base)  # type: ignore[name-defined]
-    if sip is None:
-        raise RuntimeError("PyQt5 requires sip to wrap a C++ pointer.")
-    return sip.wrapinstance(ptr, base)
+    else:
+        return sip.wrapinstance(ptr, base)  # type: ignore[name-defined]
 
 
 # Set up compatibility shims immediately upon import
 _setup_compatibility()
-
-# Both bindings' Signal/Slot spellings, resolved once. Import these from the
-# shim rather than reaching for ``QtCore.pyqtSignal`` / ``QtCore.Signal``:
-# only one of those exists on any given binding, and the shim does not write
-# the missing one back onto the shared binding module.
-# Signals do not need real GUI mode -- only the widget imports do. When the
-# shim is stubbed out but a binding happens to be loaded already (headless IDA
-# 9.1), resolve against the real thing instead of handing back a no-op.
-_SIGNAL_SLOT_SOURCE = QtCore if _QT_AVAILABLE else _loaded_qtcore()
-_SIGNAL_SLOT = _resolve_signal_slot(_SIGNAL_SLOT_SOURCE)
-Signal = _SIGNAL_SLOT["Signal"]
-pyqtSignal = _SIGNAL_SLOT["pyqtSignal"]
-Slot = _SIGNAL_SLOT["Slot"]
-pyqtSlot = _SIGNAL_SLOT["pyqtSlot"]
-
-if not _QT_AVAILABLE:
-    # Keep the stub namespace agreeing with the module-level names, so
-    # ``QtCore.Signal`` and ``qt_shim.Signal`` never disagree.
-    for _name, _factory in _SIGNAL_SLOT.items():
-        setattr(QtCore, _name, staticmethod(_factory))
-    del _name, _factory
 
 # Export all Qt classes and constants for easy importing
 __all__ = [
@@ -1008,16 +832,10 @@ __all__ = [
     "QT6",
     "QT_VERSION",
     "QT_BINDING",
-    "QT_GRAPHICS_AVAILABLE",
     # Qt modules (for module-style imports)
     "QtCore",
     "QtGui",
     "QtWidgets",
-    # Signal/Slot (both bindings' spellings; see _resolve_signal_slot)
-    "Signal",
-    "Slot",
-    "pyqtSignal",
-    "pyqtSlot",
     # Qt Core
     "Qt",
     "QEvent",
@@ -1044,7 +862,6 @@ __all__ = [
     "QCheckBox",
     "QComboBox",
     "QDialog",
-    "QDialogButtonBox",
     "QFileDialog",
     "QFrame",
     "QGroupBox",
@@ -1071,13 +888,11 @@ __all__ = [
     "QTextBrowser",
     "QTextEdit",
     "QToolButton",
-    "QTreeView",
     "QTreeWidget",
     "QTreeWidgetItem",
     "QVBoxLayout",
     "QWidget",
     "QSizePolicy",
-    "QSortFilterProxyModel",
     # Utility functions
     "set_high_dpi_attributes",
     "get_text_margins_as_tuple",
