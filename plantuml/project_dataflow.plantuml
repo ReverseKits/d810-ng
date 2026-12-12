@@ -1,0 +1,58 @@
+@startuml
+title 项目配置如何选中基本块规则
+skinparam shadowing false
+skinparam activityBackgroundColor #F3F7FB
+skinparam activityBorderColor #536D84
+
+' 两列表示数据来源，实际执行顺序见 headless.plantuml。
+start
+fork
+    partition "项目配置与 Pass 注册表" {
+        #FFF0CE:default_indirect_resolution.json
+        pass_id = indirect-branch-resolver;
+        :ProjectConfiguration.from_file()
+        json.load() 读取项目字典;
+        :读取 additional_configuration 中的 pipeline_v2
+        逐项调用 PipelineConfig.from_dict();
+        :operational_config_v2_pass_registry()
+        创建 PassRegistry 并注册可执行的 Pass;
+        :对每个 config 调用 registry.build_spec(config)
+        校验 Pass ID 和参数;
+        :require_config_v2_project_with_registry()
+        返回 configs 和同一个 registry;
+        :compile_config_v2_hook_schedule()
+        通过 _flow_rule_from() 映射实现名;
+        #D8ECFF:schedule.block_bindings 中的一项
+        lane = block
+        rule.name = IndirectBranchResolver;
+    }
+fork again
+    partition "Python 规则类注册表" {
+        #FFF0CE:load_optimizer_registries()
+        扫描并导入优化器模块;
+        :FlowOptimizationRule.registry
+        保存已注册的基本块规则类;
+        :_build_known_block_rules()
+        对非抽象类调用 rule_cls();
+        #D8ECFF:candidate_known_blk_rules
+        包含 IndirectBranchResolver 实例;
+    }
+end fork
+
+partition "D810State._activate_project() 中的内置规则匹配" {
+    :遍历已启用的 block_bindings
+    按 rule.name == rule_conf.name 匹配实例;
+    :resolve_arch_config() 解析参数
+    _configure_rule_for_schedule() 配置实例;
+    :candidate_blk_rules.append(blk_rule);
+    :manager.configure_block_optimizer(...)
+    保存选中的规则到 block_optimizer_rules;
+    #DDF3E6:激活成功后更新 D810State
+    current_project、known_blk_rules、current_blk_rules;
+}
+stop
+legend bottom
+  两列按数据来源分组，调用顺序见 headless.plantuml。
+  指令级规则对应 instruction_bindings 和 candidate_known_ins_rules。
+endlegend
+@enduml

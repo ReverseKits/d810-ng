@@ -1,0 +1,97 @@
+@startuml
+!pragma layout smetana
+title D810 核心类关系
+skinparam shadowing false
+skinparam classAttributeIconSize 0
+hide circle
+hide empty members
+
+' manager/state.py, core/config.py, core/project.py
+class D810State #D8ECFF {
+    known_ins_rules / known_blk_rules
+    current_ins_rules / current_blk_rules
+    load_project(project_index)
+    _activate_project(...)
+    start_d810()
+}
+class D810Configuration {
+    _options : dict
+    discover_projects()
+}
+class ProjectManager {
+    _projects : dict
+    get(project_index)
+}
+class ProjectConfiguration {
+    path
+    description
+    additional_configuration : dict
+    from_file(path)
+}
+D810State --> ProjectManager : project_manager
+D810State --> D810Configuration : d810_config
+ProjectManager --> D810Configuration : config
+ProjectManager --> "0..*" ProjectConfiguration : _projects
+D810State --> "0..1" ProjectConfiguration : current_project
+
+' passes/config_v2_hook_runtime.py
+class ConfigV2HookSchedule #FFF0CE {
+    configured_pass_ids
+    instruction_bindings
+    block_bindings
+}
+class ConfigV2HookBinding {
+    pass_id
+    implementation_id
+    lane
+}
+class RuleConfiguration {
+    name
+    is_activated
+    config : dict
+}
+D810State ..> ConfigV2HookSchedule : 激活项目时使用
+ConfigV2HookSchedule --> "0..*" ConfigV2HookBinding : 两组绑定
+ConfigV2HookBinding --> RuleConfiguration : rule
+
+' manager/manager.py, hexrays/hooks/
+class D810Manager #D8ECFF {
+    configure_instruction_optimizer(...)
+    configure_block_optimizer(...)
+    configure_ctree_optimizer(...)
+    start()
+    stop()
+}
+D810State --> D810Manager : manager
+class InstructionOptimizerManager {
+    func(...)
+}
+class BlockOptimizerManager {
+    func(blk)
+}
+class HexraysDecompilationHook {
+    maturity(cfunc, new_maturity)
+}
+class CtreeOptimizerManager {
+    on_maturity(cfunc, new_maturity)
+}
+D810Manager --> InstructionOptimizerManager : instruction_optimizer
+D810Manager --> BlockOptimizerManager : block_optimizer
+D810Manager --> HexraysDecompilationHook : hx_decompiler_hook
+D810Manager --> CtreeOptimizerManager : ctree_optimizer
+HexraysDecompilationHook ..> CtreeOptimizerManager : 转发 CTree 事件
+
+abstract class InstructionOptimizationRule #DDF3E6
+abstract class FlowOptimizationRule #DDF3E6
+abstract class CtreeOptimizationRule #DDF3E6
+InstructionOptimizerManager ..> InstructionOptimizationRule : 指令规则
+BlockOptimizerManager ..> FlowOptimizationRule : 基本块规则
+CtreeOptimizerManager ..> CtreeOptimizationRule : 语法树规则
+FlowOptimizationRule <|-- IndirectBranchResolver
+FlowOptimizationRule <|-- IndirectCallResolver
+
+legend bottom
+  实线箭头表示持有引用，虚线箭头表示使用，空心三角指向父类。
+  current_project 引用项目列表中的当前项。配置到规则的转换见 project_dataflow.plantuml。
+endlegend
+@enduml
