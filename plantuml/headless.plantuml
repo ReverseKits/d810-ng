@@ -1,0 +1,81 @@
+@startuml
+autoactivate on
+
+participant "caller" as caller
+participant "headless.py" as headless
+participant "core/config.py" as config
+participant "manager/state.py" as state
+participant "core/project.py" as project
+participant "manager/manager.py" as manager
+participant "passes/config_v2_hook_runtime.py" as config_v2_hook_runtime
+participant "passes/pipeline_config_parser.py" as pipeline_config_parser
+participant "passes/operational_config_v2.py" as operational_config_v2
+participant "passes/registry.py\nPassRegistry" as registry
+
+!procedure $configure()
+  caller -> headless : configure
+  headless -> headless : _make_config
+  headless -> config : new D810Configuration
+  note left: user_cfg_dir: .idapro/cfg/d810
+  config -> config : _load
+  note left: _options为加载的json对象
+    return /' _load '/
+    return /' D810Configuration '/
+    return /' _make_config() '/
+    headless -> headless :load_optimizer_registries
+    return /' load_optimizer_registries '/
+    
+    headless -> headless: _make_state
+    headless -> state: new D810State
+    state -> state : reset
+    state -> project: new ProjectManager
+    state -> project: ~__post_init~__
+    return
+    project -> project : load_all
+    project -> config : discover_projects
+    note left: plugin_dir=src/d810/conf
+    return /' discover_projects '/
+    note left
+         放在ProjectManager的_projects变量中 -> dict[str, ProjectConfiguration] 
+    遍历所有的json,每个json对应于一个ProjectConfiguration对象
+    end note
+    return /' load_all '/
+    state -> manager: new D810Manager
+    return /' new D810Manager  '/
+    return /' __post_init__  '/
+    
+    return /' state reset '/
+    return /' new D810State '/
+    return /' _make_state '/
+    
+    headless -> state: load
+    state -> state : _load_first_valid_project
+    
+    return /' _load_first_valid_project '/
+    return /' load '/
+    
+    headless -> state: load_project
+    state -> state : _activate_project
+    state -> config_v2_hook_runtime : compile_config_v2_hook_schedule
+    config_v2_hook_runtime -> pipeline_config_parser:require_config_v2_project_with_registry
+    pipeline_config_parser -> pipeline_config_parser:pipeline_configs_from_project_config
+
+    return configs
+    pipeline_config_parser -> operational_config_v2: operational_config_v2_pass_registry()
+    return registry
+    loop for config in configs
+        pipeline_config_parser -> registry: build_spec(config)
+        return PassSpec
+    end
+    return configs, registry
+    return  /' compile_config_v2_hook_schedule '/
+    return  /' _activate_project '/
+    return  /' load_project '/
+    
+    return /' configure() '/
+!endprocedure
+
+
+
+$configure()
+@enduml

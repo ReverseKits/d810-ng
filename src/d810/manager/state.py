@@ -294,8 +294,13 @@ class D810State(metaclass=SingletonMeta):
         self._initialized: bool = False
         self._diagnostics_capture_observers: set[typing.Callable[[bool], None]] = set()
         self.d810_config: D810Configuration = d810_config or D810Configuration()
+        # 用于恢复诊断数据采集开关，控制是否将反编译过程中的诊断快照记录到 SQLite 数据库。
         self._apply_diagnostics_capture_preference()
+        # 控制优化器回调的记录详细程度。
+        # summary:	汇总未产生修改的回调，详细记录实际修改和失败事件(默认）
+        # full:	详细记录每一次回调
         self._apply_execution_callback_detail_preference()
+        # 批量恢复其他运行时配置
         self._apply_runtime_settings_preferences()
         self.project_manager = ProjectManager(self.d810_config)
         self.current_project_index: int = 0
