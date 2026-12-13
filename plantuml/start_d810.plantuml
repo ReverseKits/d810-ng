@@ -1,0 +1,94 @@
+@startuml
+title D810 启动时序 · 从当前项目规则到 Hex-Rays 回调
+hide footbox
+skinparam shadowing false
+skinparam sequenceMessageAlign center
+skinparam ParticipantPadding 12
+
+participant "调用方\nheadless.start() / pytest" as caller
+participant "D810State\nstate.py" as state #D8ECFF
+participant "Hex-Rays 后端\nregistration.py" as backend
+participant "D810Manager\nmanager.py" as manager #D8ECFF
+participant "InstructionOptimizerManager\noptinsn_t" as insn
+participant "BlockOptimizerManager\noptblock_t" as block
+participant "HexraysDecompilationHook\nHexrays_Hooks" as hooks
+
+== 启动前检查 · state.py:1861 ==
+caller -> state : start_d810()
+state -> state : ensure_hexrays_available(force_load=True)
+break Hex-Rays 不可用
+    state --> caller : 记录错误并提前返回
+end
+
+== 重点一 · 分析代码如何获得 Hex-Rays 能力？ ==
+state -> state : _register_backend_analysis_providers()  [state.py:1867]
+state -> backend : register_hexrays_backend_providers()
+activate backend
+note right of backend #FFF0CE
+  依次向各注册表提供五项能力
+  register_condition_chain_walkers()  遍历条件链
+  register_microcode_evidence()  读取微码信息
+  register_mop_ops()  比较微码操作数
+  register_branch_ownership_provers()  创建分支证明器
+  ensure_hexrays_fact_lifter_registered()  从微码提取分析事实
+end note
+backend --> state : 注册完成
+deactivate backend
+note over state, manager
+  后续回调执行规则时，分析代码按需取用已注册的实现。
+  例如，表达式匹配可通过 get_mop_ops() 获取 HexRaysMopOps。
+end note
+
+== 准备插件运行环境 ==
+opt manager.started
+    state -> manager : stop()
+end
+state -> manager : _prepare_plugin_host_capabilities()
+state -> state : _rebind_retired_external_implementations()
+
+== 重点二 · 当前项目启用了哪些规则？ ==
+note over state, manager #FFF0CE
+  _activate_project() 已经选好规则实例。
+  跟踪间接跳转时，在 current_blk_rules 中查找 IndirectBranchResolver。
+end note
+state -> manager : configure_instruction_optimizer(current_ins_rules 的副本, ...)
+state -> manager : configure_block_optimizer(current_blk_rules 的副本, ...)
+state -> manager : configure_preparation_scripts(...)
+state -> manager : start()
+activate manager
+manager -> manager : load_optimizer_registries()\n初始化执行范围服务和存储
+
+== 重点三 · 规则实例交给谁执行？ ==
+manager -> insn : 创建并 configure(...)  [manager.py:2827]
+manager -> block : 创建并 configure(...)  [manager.py:2840]
+loop instruction_optimizer_rules 中的每条规则
+    manager -> insn : add_rule(rule)
+end
+loop block_optimizer_rules 中的每条规则
+    manager -> block : add_rule(cfg_rule)  [manager.py:2860]
+end
+opt 已创建预分析运行时
+    manager -> manager : _load_preanalysis_profile_modules()\n注册项目所需的事实采集器
+end
+manager -> manager : 创建 CtreeOptimizerManager 并添加 CTree 规则
+manager -> hooks : 创建回调对象，传入 CTree 管理器等依赖
+manager -> manager : _compile_execution_scope()
+
+== 重点四 · 何时安装 Hex-Rays 回调？ ==
+group _install_hooks()  [manager.py:4612]
+    manager -> manager : 绑定反编译生命周期事件处理函数
+    manager -> insn : install()  [manager.py:4758]
+    manager -> block : install()  [manager.py:4759]
+    manager -> hooks : hook()  [manager.py:4760]
+end
+manager -> manager : _started = True
+manager --> state : start() 完成
+deactivate manager
+state -> state : 保存 last_project_index
+state --> caller : start_d810() 返回
+
+note over caller, hooks #DDF3E6
+  后续由调用方发起 idaapi.decompile(func_ea)。Hex-Rays 在反编译过程中触发已安装的回调。
+  跟读基本块规则时，下一处断点是 optblock_adapter.py 中的 BlockOptimizerManager.func(blk)。
+end note
+@enduml
